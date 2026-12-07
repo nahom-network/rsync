@@ -54,7 +54,7 @@ jobs:
           }
 
       # --------------------------------------------------
-      # 3. Install Cygwin and build dependencies
+      # 3. Install Cygwin dependencies
       # --------------------------------------------------
       - name: Install Cygwin
         run: |
@@ -96,8 +96,7 @@ jobs:
             $packages
           )
 
-          Write-Host "Starting Cygwin installation..."
-          Write-Host "Root: $env:CYGWIN_ROOT"
+          Write-Host "Installing Cygwin dependencies..."
           Write-Host "Packages: $packages"
 
           $process = Start-Process `
@@ -130,7 +129,7 @@ jobs:
           }
 
       # --------------------------------------------------
-      # 4. Upload installation logs
+      # 4. Upload Cygwin installation logs
       # --------------------------------------------------
       - name: Upload Cygwin installation logs
         if: always()
@@ -165,7 +164,7 @@ jobs:
           $bash = "$env:CYGWIN_ROOT\bin\bash.exe"
 
           $buildScript = @'
-          set -euxo pipefail
+          set -Eeuo pipefail
 
           WORKSPACE="$(cygpath -u "$CYGWIN_WORKSPACE")"
 
@@ -181,12 +180,11 @@ jobs:
           ls -la
 
           echo "======================================"
-          echo "Preparing generated source files locally"
+          echo "Preparing generated source files"
           echo "======================================"
 
-          # Do not use fetchgen.
-          # fetchgen requires an external rsync server connection.
-          # Generate configure.sh and config.h.in locally instead.
+          # Generate source files locally.
+          # Avoid fetching generated files from the external rsync server.
 
           ./prepare-source build
 
@@ -205,7 +203,9 @@ jobs:
           ./configure.sh \
             --prefix=/usr \
             --with-included-popt \
-            --disable-openssl
+            --disable-openssl \
+            --disable-md2man \
+            --disable-idn
 
           echo "======================================"
           echo "Compiling rsync"
@@ -218,6 +218,7 @@ jobs:
           echo "======================================"
 
           test -f ./rsync.exe
+
           ./rsync.exe --version
 
           echo "======================================"
@@ -243,7 +244,9 @@ jobs:
 
           ldd ./rsync.exe | awk '{
             for (i = 1; i <= NF; i++) {
-              if ($i ~ /^\/(usr\/)?bin\/.*\.dll$/) print $i
+              if ($i ~ /^\/(usr\/)?bin\/.*\.dll$/) {
+                print $i
+              }
             }
           }' | sort -u > /tmp/rsync-dlls.txt
 
@@ -253,6 +256,10 @@ jobs:
               cp -L "$dll" "$DIST/bin/"
             fi
           done < /tmp/rsync-dlls.txt
+
+          echo "======================================"
+          echo "Generating build information"
+          echo "======================================"
 
           ./rsync.exe --version > "$DIST/BUILD-INFO.txt"
 
@@ -279,6 +286,8 @@ jobs:
             This is a Cygwin build, not a native Windows/MSVC build.
 
             OpenSSL integration is disabled in this build.
+            IDN support is disabled.
+            Manpage generation is disabled.
 
             The included DLLs provide the runtime dependencies detected
             during the build. Test on a clean Windows machine before
@@ -303,7 +312,7 @@ jobs:
 
           $scriptPath = "$env:RUNNER_TEMP\build-rsync.sh"
 
-          # Normalize Windows CRLF and CR to Unix LF.
+          # Normalize Windows line endings.
           $buildScript = $buildScript -replace "`r`n", "`n"
           $buildScript = $buildScript -replace "`r", "`n"
 
@@ -314,8 +323,7 @@ jobs:
             [System.Text.UTF8Encoding]::new($false)
           )
 
-          Write-Host "Checking generated Bash script..."
-          Get-Content $scriptPath -TotalCount 5
+          Write-Host "Running rsync build..."
 
           & $bash --login $scriptPath
 
@@ -426,6 +434,7 @@ jobs:
 
             **Note:** This is a Cygwin build, not a native Windows/MSVC build.
             OpenSSL integration is disabled in this build.
+            IDN support and manpage generation are disabled.
 
           files: |
             dist/rsync-cygwin-x86_64.zip
