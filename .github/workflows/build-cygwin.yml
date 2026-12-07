@@ -55,7 +55,8 @@ jobs:
 
       # --------------------------------------------------
       # 3. Install Cygwin
-      # EXACTLY PRESERVED FROM YOUR WORKING VERSION
+      # Original working installer approach preserved.
+      # Added development dependencies for rsync features.
       # --------------------------------------------------
       - name: Install Cygwin
         run: |
@@ -72,6 +73,9 @@ jobs:
             "openssl"
             "ca-certificates"
             "zlib-devel"
+            "libxxhash-devel"
+            "libzstd-devel"
+            "liblz4-devel"
           ) -join ","
 
           $setupArgs = @(
@@ -182,7 +186,8 @@ jobs:
 
           ./configure.sh \
             --prefix=/usr \
-            --with-included-popt
+            --with-included-popt \
+            --disable-openssl
 
           echo "======================================"
           echo "Compiling rsync"
@@ -255,6 +260,8 @@ jobs:
           IMPORTANT:
             This is a Cygwin build, not a native Windows/MSVC build.
 
+            OpenSSL integration is disabled in this build.
+
             The included DLLs provide the runtime dependencies detected
             during the build. Test on a clean Windows machine before
             distributing this archive.
@@ -274,12 +281,11 @@ jobs:
 
           $scriptPath = "$env:RUNNER_TEMP\build-rsync.sh"
 
-          # Fix the Windows CRLF line endings.
-          # Bash requires Unix LF line endings.
+          # Normalize Windows CRLF and CR to Unix LF.
           $buildScript = $buildScript -replace "`r`n", "`n"
           $buildScript = $buildScript -replace "`r", "`n"
 
-          # Write UTF-8 without BOM and with LF line endings.
+          # Write UTF-8 without BOM.
           [System.IO.File]::WriteAllText(
             $scriptPath,
             $buildScript,
@@ -381,6 +387,7 @@ jobs:
             ```
 
             **Note:** This is a Cygwin build, not a native Windows/MSVC build.
+            OpenSSL integration is disabled in this build.
 
           files: |
             dist/rsync-cygwin-x86_64.zip
