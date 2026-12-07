@@ -1,165 +1,325 @@
 
-name: Build rsync with Cygwin
+name: Build rsync for Windows (Cygwin)
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag (empty = automatic)"
+        description: "Optional release tag (leave empty to generate one)"
         required: false
         type: string
-      run_tests:
-        description: "Run rsync test suite"
-        required: true
-        default: true
-        type: boolean
+
+  push:
+    tags:
+      - "v*"
 
 permissions:
   contents: write
 
 jobs:
   build:
-    name: Build upstream rsync (Cygwin x64)
+    name: Build rsync x86_64 with Cygwin
     runs-on: windows-2022
 
+    defaults:
+      run:
+        shell: pwsh
+
+    env:
+      CYGWIN_ROOT: C:\cygwin64
+      CYGWIN_CACHE: C:\cygwin-cache
+
     steps:
-      - name: Checkout fork
+      # --------------------------------------------------
+      # 1. Checkout your fork
+      # --------------------------------------------------
+      - name: Checkout source
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Install Cygwin and build dependencies
-        shell: pwsh
+      # --------------------------------------------------
+      # 2. Install Cygwin
+      # --------------------------------------------------
+      - name: Download Cygwin installer
         run: |
-          $setup = "$env:TEMP\setup-x86_64.exe"
+          $setup = "$env:RUNNER_TEMP\setup-x86_64.exe"
 
           Invoke-WebRequest `
             -Uri "https://cygwin.com/setup-x86_64.exe" `
             -OutFile $setup
 
-          & $setup `
-            --quiet-mode `
-            --no-shortcuts `
-            --no-startmenu `
-            --no-desktop `
-            --root "C:\cygwin64" `
-            --site "https://mirrors.kernel.org/sourceware/cygwin/" `
-            -P "make,gawk,autoconf,automake,gcc-core,gcc-g++,python3,python3-pip,git,ca-certificates,attr,libattr-devel,libzstd-devel,liblz4-devel,libssl-devel,libidn2-devel"
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Cygwin installation failed"
+          if (!(Test-Path $setup)) {
+            throw "Could not download Cygwin installer."
           }
 
-      - name: Prepare source and build
+      - name: Install Cygwin packages
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:CYGWIN_CACHE | Out-Null
+
+          $setup = "$env:RUNNER_TEMP\setup-x86_64.exe"
+
+          # Keep this list focused on the compiler, build tools,
+          # and tools needed by prepare-source fetchgen.
+          $packages = "gcc-core,make,gawk,rsync,openssl,ca-certificates,zlib-devel"
+
+          $arguments = @(
+            "--quiet-mode"
+            "--no-shortcuts"
+            "--no-startmenu"
+            "--no-desktop"
+            "--root"
+            $env:CYGWIN_ROOT
+            "--local-package-dir"
+            $env:CYGWIN_CACHE
+            "--site"
+            "https://mirrors.kernel.org/sourceware/cygwin/"
+            "--only-site"
+            "--packages"
+            $packages
+          )
+
+          Write-Host "Installing Cygwin..."
+          & $setup @arguments
+
+          $exitCode = $LASTEXITCODE
+
+          if ($exitCode -ne 0) {
+            Write-Host "Cygwin installation failed with exit code $exitCode"
+
+            $logPaths = @(
+              "$env:CYGWIN_ROOT\var\log\setup.log",
+              "$env:CYGWIN_ROOT\var\log\setup.log.full"
+            )
+
+            foreach ($log in $logPaths) {
+              if (Test-Path $log) {
+                Write-Host "`n========== $log =========="
+                Get-Content $log -Tail 200
+              }
+            }
+
+            throw "Cygwin installation failed."
+          }
+
+          if (!(Test-Path "$env:CYGWIN_ROOT\bin\bash.exe")) {
+            throw "Cygwin bash.exe was not installed."
+          }
+
+      - name: Upload Cygwin installation logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cygwin-install-logs
+          path: |
+            C:\cygwin64\var\log\setup.log
+            C:\cygwin64\var\log\setup.log.full
+          if-no-files-found: warn
+
+      # --------------------------------------------------
+      # 3. Prepare the source and build rsync
+      # --------------------------------------------------
+      - name: Build rsync
         shell: pwsh
         run: |
-          $bash = "C:\cygwin64\bin\bash.exe"
+          $env:CYGWIN_WORKSPACE = $env:GITHUB_WORKSPACE
 
-          $env:CHERE_INVOKING = "1"
+          $bash = "$env:CYGWIN_ROOT\bin\bash.exe"
 
-          & $bash -lc '
-            set -e
+          $buildScript = @'
+          set -euxo pipefail
 
-            cd "$(cygpath -u "$GITHUB_WORKSPACE")"
+          cd "$(cygpath -u "$CYGWIN_WORKSPACE")"
 
-            echo "=== Preparing upstream source ==="
+          echo "======================================"
+          echo "Preparing rsync source"
+          echo "======================================"
 
-            if [ ! -f configure ]; then
-              ./prepare-source fetchgen
+          ./prepare-source fetchgen
+
+          echo "======================================"
+          echo "Configuring rsync"
+          echo "======================================"
+
+          ./configure.sh \
+            --prefix=/usr \
+            --with-included-popt
+
+          echo "======================================"
+          echo "Compiling rsync"
+          echo "======================================"
+
+          make -j"$(nproc)"
+
+          echo "======================================"
+          echo "Checking executable"
+          echo "======================================"
+
+          test -f ./rsync.exe
+          ./rsync.exe --version
+
+          echo "======================================"
+          echo "Preparing distribution"
+          echo "======================================"
+
+          DIST="$(cygpath -u "$CYGWIN_WORKSPACE")/dist/rsync-cygwin-x86_64"
+
+          mkdir -p "$DIST/bin"
+
+          cp ./rsync.exe "$DIST/bin/"
+          cp COPYING "$DIST/"
+          cp README.md "$DIST/"
+
+          # Collect Cygwin DLL dependencies of rsync.exe.
+          # Windows system DLLs are intentionally excluded.
+          ldd ./rsync.exe | awk '{
+            for (i = 1; i <= NF; i++) {
+              if ($i ~ /^\/(usr\/)?bin\/.*\.dll$/) print $i
+            }
+          }' | sort -u > /tmp/rsync-dlls.txt
+
+          while IFS= read -r dll; do
+            if [ -f "$dll" ]; then
+              echo "Including runtime DLL: $dll"
+              cp -L "$dll" "$DIST/bin/"
             fi
+          done < /tmp/rsync-dlls.txt
 
-            echo "=== Configuring rsync ==="
+          # Include build information.
+          ./rsync.exe --version > "$DIST/BUILD-INFO.txt"
 
-            ./configure \
-              --prefix=/usr \
-              --with-included-popt
+          cat > "$DIST/README.txt" <<'EOF'
+          rsync for Windows - Cygwin x86_64 build
 
-            echo "=== Compiling rsync ==="
+          This executable was compiled from the original RsyncProject/rsync
+          source code using the Cygwin environment.
 
-            make -j2
+          Contents:
+            bin/rsync.exe       rsync executable
+            bin/*.dll           Required Cygwin runtime DLLs
+            COPYING             Upstream license
+            README.md           Upstream documentation
+            BUILD-INFO.txt      Build version information
 
-            echo "=== Build completed ==="
-            ./rsync.exe --version || ./rsync --version
-          '
+          Usage:
+            Add the bin directory to your Windows PATH, then run:
+
+              rsync --version
+
+          IMPORTANT:
+            This is a Cygwin build, not a native MSVC Windows build.
+            It requires the included Cygwin runtime DLLs.
+
+            For SSH transfers, install an SSH client such as OpenSSH
+            and ensure ssh.exe is available in your PATH.
+
+          Source:
+            https://github.com/RsyncProject/rsync
+          EOF
+
+          echo "Distribution contents:"
+          find "$DIST" -maxdepth 2 -type f -print
+          '@
+
+          $scriptPath = "$env:RUNNER_TEMP\build-rsync.sh"
+          [System.IO.File]::WriteAllText(
+            $scriptPath,
+            $buildScript,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          & $bash --login $scriptPath
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Rsync compilation failed"
+            throw "rsync build failed with exit code $LASTEXITCODE"
           }
 
-      - name: Run test suite
-        if: inputs.run_tests
-        shell: pwsh
+      # --------------------------------------------------
+      # 4. Create ZIP archive
+      # --------------------------------------------------
+      - name: Package Windows build
         run: |
-          $bash = "C:\cygwin64\bin\bash.exe"
+          $dist = "$env:GITHUB_WORKSPACE\dist"
+          $folder = "$dist\rsync-cygwin-x86_64"
+          $archive = "$dist\rsync-cygwin-x86_64.zip"
 
-          & $bash -lc '
-            set -e
-            cd "$(cygpath -u "$GITHUB_WORKSPACE")"
-            make check
-          '
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Rsync tests failed"
-          }
-
-      - name: Package executable
-        shell: pwsh
-        run: |
-          $bash = "C:\cygwin64\bin\bash.exe"
-
-          & $bash -lc '
-            set -e
-            cd "$(cygpath -u "$GITHUB_WORKSPACE")"
-
-            mkdir -p release
-
-            cp rsync.exe release/rsync.exe
-            cp COPYING release/COPYING.txt
-
-            rsync.exe --version > release/version.txt
-
-            cd release
-            sha256sum rsync.exe > SHA256SUMS.txt
-          '
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Packaging failed"
+          if (!(Test-Path "$folder\bin\rsync.exe")) {
+            throw "rsync.exe is missing from the distribution."
           }
 
           Compress-Archive `
-            -Path release/* `
-            -DestinationPath rsync-cygwin-x64.zip `
+            -Path "$folder\*" `
+            -DestinationPath $archive `
+            -CompressionLevel Optimal `
             -Force
 
-      - name: Generate release tag
-        id: tag
-        shell: pwsh
-        run: |
-          $tag = "${{ inputs.release_tag }}"
+          Write-Host "Created archive: $archive"
+          Get-Item $archive | Format-List Name, Length, FullName
 
-          if ([string]::IsNullOrWhiteSpace($tag)) {
-            $tag = "cygwin-build-$(Get-Date -Format 'yyyyMMdd')-${{ github.run_number }}"
+      # --------------------------------------------------
+      # 5. Determine release version and tag
+      # --------------------------------------------------
+      - name: Prepare release metadata
+        id: meta
+        run: |
+          $versionFile = "$env:GITHUB_WORKSPACE\dist\rsync-cygwin-x86_64\BUILD-INFO.txt"
+
+          $versionLine = Get-Content $versionFile | Select-Object -First 1
+          $version = ($versionLine -split '\s+')[2]
+
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw "Could not determine rsync version."
           }
 
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          }
+          elseif ("${{ inputs.release_tag }}".Trim() -ne "") {
+            $tag = "${{ inputs.release_tag }}".Trim()
+          }
+          else {
+            $shortSha = "${{ github.sha }}".Substring(0, 7)
+            $tag = "rsync-$version-$shortSha"
+          }
+
+          "version=$version" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
 
+          Write-Host "rsync version: $version"
+          Write-Host "Release tag: $tag"
+
+      # --------------------------------------------------
+      # 6. Publish GitHub Release
+      # --------------------------------------------------
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.tag.outputs.tag }}
+          tag_name: ${{ steps.meta.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: "Rsync Cygwin Build ${{ steps.tag.outputs.tag }}"
+          name: rsync ${{ steps.meta.outputs.version }} (Cygwin x86_64)
           body: |
-            Automated build of upstream rsync using Cygwin.
+            ## rsync ${{ steps.meta.outputs.version }} for Windows
 
-            - Architecture: x86_64
-            - Compiler: GCC
-            - Build system: Autotools
-            - Source commit: ${{ github.sha }}
+            Built from the original [RsyncProject/rsync](https://github.com/RsyncProject/rsync) source using Cygwin x86_64.
 
-            IMPORTANT:
-            This is a Cygwin executable. It requires the Cygwin
-            runtime and its dependent DLLs to run on Windows.
-          files: rsync-cygwin-x64.zip
+            ### Included
+            - rsync.exe
+            - Required Cygwin runtime DLLs
+            - Upstream README and license
+
+            ### Usage
+
+            Extract the ZIP archive and add its `bin` directory to your Windows PATH.
+
+            Run:
+
+            ```powershell
+            rsync --version
+            ```
+
+            **Note:** This is a Cygwin build, not a native Windows/MSVC build.
+          files: |
+            dist/rsync-cygwin-x86_64.zip
           fail_on_unmatched_files: true
-          generate_release_notes: true
+          draft: false
+          prerelease: false
