@@ -54,9 +54,7 @@ jobs:
           }
 
       # --------------------------------------------------
-      # 3. Install Cygwin
-      # Original working installer approach preserved.
-      # Added development dependencies for rsync features.
+      # 3. Install Cygwin and build dependencies
       # --------------------------------------------------
       - name: Install Cygwin
         run: |
@@ -67,15 +65,17 @@ jobs:
 
           $packages = @(
             "gcc-core"
+            "gcc-g++"
             "make"
             "gawk"
-            "rsync"
-            "openssl"
-            "ca-certificates"
+            "autoconf"
+            "automake"
             "zlib-devel"
             "libxxhash-devel"
             "libzstd-devel"
             "liblz4-devel"
+            "openssl"
+            "ca-certificates"
           ) -join ","
 
           $setupArgs = @(
@@ -98,7 +98,6 @@ jobs:
 
           Write-Host "Starting Cygwin installation..."
           Write-Host "Root: $env:CYGWIN_ROOT"
-          Write-Host "Package cache: $env:CYGWIN_CACHE"
           Write-Host "Packages: $packages"
 
           $process = Start-Process `
@@ -130,6 +129,9 @@ jobs:
             throw "Cygwin bash.exe was not installed."
           }
 
+      # --------------------------------------------------
+      # 4. Upload installation logs
+      # --------------------------------------------------
       - name: Upload Cygwin installation logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -141,20 +143,20 @@ jobs:
           if-no-files-found: warn
 
       # --------------------------------------------------
-      # 4. Verify Cygwin environment
+      # 5. Verify Cygwin environment
       # --------------------------------------------------
       - name: Verify Cygwin installation
         run: |
           $bash = "$env:CYGWIN_ROOT\bin\bash.exe"
 
-          & $bash --login -c "uname -a && gcc --version && make --version && rsync --version"
+          & $bash --login -c "uname -a && gcc --version && g++ --version && make --version && autoconf --version && automake --version"
 
           if ($LASTEXITCODE -ne 0) {
             throw "Cygwin environment verification failed."
           }
 
       # --------------------------------------------------
-      # 5. Build upstream rsync
+      # 6. Build upstream rsync
       # --------------------------------------------------
       - name: Build rsync
         run: |
@@ -165,7 +167,11 @@ jobs:
           $buildScript = @'
           set -euxo pipefail
 
-          cd "$(cygpath -u "$CYGWIN_WORKSPACE")"
+          WORKSPACE="$(cygpath -u "$CYGWIN_WORKSPACE")"
+
+          exec > >(tee -a "$WORKSPACE/build.log") 2>&1
+
+          cd "$WORKSPACE"
 
           echo "======================================"
           echo "Source directory"
@@ -175,10 +181,22 @@ jobs:
           ls -la
 
           echo "======================================"
-          echo "Preparing generated source files"
+          echo "Preparing generated source files locally"
           echo "======================================"
 
-          ./prepare-source fetchgen
+          # Do not use fetchgen.
+          # fetchgen requires an external rsync server connection.
+          # Generate configure.sh and config.h.in locally instead.
+
+          ./prepare-source build
+
+          echo "======================================"
+          echo "Verifying generated files"
+          echo "======================================"
+
+          test -f configure.sh
+          test -f config.h.in
+          test -f aclocal.m4
 
           echo "======================================"
           echo "Configuring rsync"
@@ -193,7 +211,7 @@ jobs:
           echo "Compiling rsync"
           echo "======================================"
 
-          make -j"$(nproc)"
+          make -j2
 
           echo "======================================"
           echo "Testing executable"
@@ -206,7 +224,7 @@ jobs:
           echo "Creating distribution"
           echo "======================================"
 
-          DIST="$(cygpath -u "$CYGWIN_WORKSPACE")/dist/rsync-cygwin-x86_64"
+          DIST="$WORKSPACE/dist/rsync-cygwin-x86_64"
 
           mkdir -p "$DIST/bin"
 
@@ -277,6 +295,10 @@ jobs:
           echo "======================================"
 
           find "$DIST" -maxdepth 2 -type f -print
+
+          echo "======================================"
+          echo "Build completed successfully"
+          echo "======================================"
           '@
 
           $scriptPath = "$env:RUNNER_TEMP\build-rsync.sh"
@@ -302,7 +324,18 @@ jobs:
           }
 
       # --------------------------------------------------
-      # 6. Package ZIP
+      # 7. Upload build logs
+      # --------------------------------------------------
+      - name: Upload rsync build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rsync-build-logs
+          path: build.log
+          if-no-files-found: warn
+
+      # --------------------------------------------------
+      # 8. Package ZIP
       # --------------------------------------------------
       - name: Package rsync
         run: |
@@ -324,10 +357,15 @@ jobs:
           Get-Item $archive | Format-List Name, Length, FullName
 
       # --------------------------------------------------
-      # 7. Prepare release metadata
+      # 9. Prepare release metadata
       # --------------------------------------------------
       - name: Prepare release metadata
         id: meta
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
           $versionFile = "$env:GITHUB_WORKSPACE\dist\rsync-cygwin-x86_64\BUILD-INFO.txt"
 
@@ -338,14 +376,14 @@ jobs:
             throw "Could not determine rsync version."
           }
 
-          if ("${{ github.ref_type }}" -eq "tag") {
-            $tag = "${{ github.ref_name }}"
+          if ($env:REF_TYPE -eq "tag") {
+            $tag = $env:REF_NAME
           }
-          elseif ("${{ inputs.release_tag }}".Trim() -ne "") {
-            $tag = "${{ inputs.release_tag }}".Trim()
+          elseif ($env:RELEASE_TAG.Trim() -ne "") {
+            $tag = $env:RELEASE_TAG.Trim()
           }
           else {
-            $shortSha = "${{ github.sha }}".Substring(0, 7)
+            $shortSha = $env:COMMIT_SHA.Substring(0, 7)
             $tag = "rsync-$version-$shortSha"
           }
 
@@ -356,7 +394,7 @@ jobs:
           Write-Host "Tag: $tag"
 
       # --------------------------------------------------
-      # 8. Publish GitHub Release
+      # 10. Publish GitHub Release
       # --------------------------------------------------
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
