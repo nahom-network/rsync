@@ -1,0 +1,165 @@
+
+name: Build rsync with Cygwin
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag (empty = automatic)"
+        required: false
+        type: string
+      run_tests:
+        description: "Run rsync test suite"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build upstream rsync (Cygwin x64)
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Cygwin and build dependencies
+        shell: pwsh
+        run: |
+          $setup = "$env:TEMP\setup-x86_64.exe"
+
+          Invoke-WebRequest `
+            -Uri "https://cygwin.com/setup-x86_64.exe" `
+            -OutFile $setup
+
+          & $setup `
+            --quiet-mode `
+            --no-shortcuts `
+            --no-startmenu `
+            --no-desktop `
+            --root "C:\cygwin64" `
+            --site "https://mirrors.kernel.org/sourceware/cygwin/" `
+            -P "make,gawk,autoconf,automake,gcc-core,gcc-g++,python3,python3-pip,git,ca-certificates,attr,libattr-devel,libzstd-devel,liblz4-devel,libssl-devel,libidn2-devel"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cygwin installation failed"
+          }
+
+      - name: Prepare source and build
+        shell: pwsh
+        run: |
+          $bash = "C:\cygwin64\bin\bash.exe"
+
+          $env:CHERE_INVOKING = "1"
+
+          & $bash -lc '
+            set -e
+
+            cd "$(cygpath -u "$GITHUB_WORKSPACE")"
+
+            echo "=== Preparing upstream source ==="
+
+            if [ ! -f configure ]; then
+              ./prepare-source fetchgen
+            fi
+
+            echo "=== Configuring rsync ==="
+
+            ./configure \
+              --prefix=/usr \
+              --with-included-popt
+
+            echo "=== Compiling rsync ==="
+
+            make -j2
+
+            echo "=== Build completed ==="
+            ./rsync.exe --version || ./rsync --version
+          '
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Rsync compilation failed"
+          }
+
+      - name: Run test suite
+        if: inputs.run_tests
+        shell: pwsh
+        run: |
+          $bash = "C:\cygwin64\bin\bash.exe"
+
+          & $bash -lc '
+            set -e
+            cd "$(cygpath -u "$GITHUB_WORKSPACE")"
+            make check
+          '
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Rsync tests failed"
+          }
+
+      - name: Package executable
+        shell: pwsh
+        run: |
+          $bash = "C:\cygwin64\bin\bash.exe"
+
+          & $bash -lc '
+            set -e
+            cd "$(cygpath -u "$GITHUB_WORKSPACE")"
+
+            mkdir -p release
+
+            cp rsync.exe release/rsync.exe
+            cp COPYING release/COPYING.txt
+
+            rsync.exe --version > release/version.txt
+
+            cd release
+            sha256sum rsync.exe > SHA256SUMS.txt
+          '
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Packaging failed"
+          }
+
+          Compress-Archive `
+            -Path release/* `
+            -DestinationPath rsync-cygwin-x64.zip `
+            -Force
+
+      - name: Generate release tag
+        id: tag
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.release_tag }}"
+
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = "cygwin-build-$(Get-Date -Format 'yyyyMMdd')-${{ github.run_number }}"
+          }
+
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: "Rsync Cygwin Build ${{ steps.tag.outputs.tag }}"
+          body: |
+            Automated build of upstream rsync using Cygwin.
+
+            - Architecture: x86_64
+            - Compiler: GCC
+            - Build system: Autotools
+            - Source commit: ${{ github.sha }}
+
+            IMPORTANT:
+            This is a Cygwin executable. It requires the Cygwin
+            runtime and its dependent DLLs to run on Windows.
+          files: rsync-cygwin-x64.zip
+          fail_on_unmatched_files: true
+          generate_release_notes: true
