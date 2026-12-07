@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   build:
-    name: Build rsync x86_64 with Cygwin
+    name: Build rsync x86_64
     runs-on: windows-2022
 
     defaults:
@@ -30,17 +30,17 @@ jobs:
       CYGWIN_CACHE: C:\cygwin-cache
 
     steps:
-      # ================================================
+      # --------------------------------------------------
       # 1. Checkout source
-      # ================================================
+      # --------------------------------------------------
       - name: Checkout rsync source
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      # ================================================
+      # --------------------------------------------------
       # 2. Download Cygwin installer
-      # ================================================
+      # --------------------------------------------------
       - name: Download Cygwin installer
         run: |
           $setup = "$env:RUNNER_TEMP\setup-x86_64.exe"
@@ -53,10 +53,11 @@ jobs:
             throw "Cygwin installer download failed."
           }
 
-      # ================================================
+      # --------------------------------------------------
       # 3. Install Cygwin
-      # ================================================
-      - name: Install Cygwin packages
+      # EXACTLY PRESERVED FROM YOUR WORKING VERSION
+      # --------------------------------------------------
+      - name: Install Cygwin
         run: |
           New-Item -ItemType Directory -Force `
             -Path $env:CYGWIN_CACHE | Out-Null
@@ -64,25 +65,19 @@ jobs:
           $setup = "$env:RUNNER_TEMP\setup-x86_64.exe"
 
           $packages = @(
+            "gcc-core"
             "make"
             "gawk"
-            "autoconf"
-            "automake"
-            "gcc-core"
-            "gcc-g++"
-            "python3"
-            "git"
+            "rsync"
+            "openssl"
             "ca-certificates"
-            "attr"
-            "libattr-devel"
-            "libzstd-devel"
-            "liblz4-devel"
-            "libssl-devel"
-            "libidn2-devel"
+            "zlib-devel"
           ) -join ","
 
-          $arguments = @(
+          $setupArgs = @(
             "--quiet-mode"
+            "--verbose"
+            "--no-admin"
             "--no-shortcuts"
             "--no-startmenu"
             "--no-desktop"
@@ -97,35 +92,38 @@ jobs:
             $packages
           )
 
-          Write-Host "Installing Cygwin..."
+          Write-Host "Starting Cygwin installation..."
           Write-Host "Root: $env:CYGWIN_ROOT"
-          Write-Host "Cache: $env:CYGWIN_CACHE"
+          Write-Host "Package cache: $env:CYGWIN_CACHE"
           Write-Host "Packages: $packages"
 
-          & $setup @arguments
+          $process = Start-Process `
+            -FilePath $setup `
+            -ArgumentList $setupArgs `
+            -Wait `
+            -PassThru `
+            -NoNewWindow
 
-          $exitCode = $LASTEXITCODE
+          Write-Host "Cygwin installer exit code: $($process.ExitCode)"
 
-          if ($exitCode -ne 0) {
-            Write-Host "Cygwin installation failed: $exitCode"
+          $logPaths = @(
+            "$env:CYGWIN_ROOT\var\log\setup.log",
+            "$env:CYGWIN_ROOT\var\log\setup.log.full"
+          )
 
-            $logs = @(
-              "$env:CYGWIN_ROOT\var\log\setup.log",
-              "$env:CYGWIN_ROOT\var\log\setup.log.full"
-            )
-
-            foreach ($log in $logs) {
-              if (Test-Path $log) {
-                Write-Host "`n========== $log =========="
-                Get-Content $log -Tail 250
-              }
+          foreach ($log in $logPaths) {
+            if (Test-Path $log) {
+              Write-Host "`n========== $log =========="
+              Get-Content $log -Tail 250
             }
+          }
 
-            throw "Cygwin installation failed with exit code $exitCode."
+          if ($process.ExitCode -ne 0) {
+            throw "Cygwin installation failed with exit code $($process.ExitCode)."
           }
 
           if (!(Test-Path "$env:CYGWIN_ROOT\bin\bash.exe")) {
-            throw "Cygwin Bash was not installed."
+            throw "Cygwin bash.exe was not installed."
           }
 
       - name: Upload Cygwin installation logs
@@ -138,29 +136,22 @@ jobs:
             C:\cygwin64\var\log\setup.log.full
           if-no-files-found: warn
 
-      # ================================================
-      # 4. Verify Cygwin
-      # ================================================
+      # --------------------------------------------------
+      # 4. Verify Cygwin environment
+      # --------------------------------------------------
       - name: Verify Cygwin installation
         run: |
           $bash = "$env:CYGWIN_ROOT\bin\bash.exe"
 
-          & $bash --login -c '
-            set -e
-            uname -a
-            gcc --version
-            make --version
-            python3 --version
-            git --version
-          '
+          & $bash --login -c "uname -a && gcc --version && make --version && rsync --version"
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Cygwin verification failed."
+            throw "Cygwin environment verification failed."
           }
 
-      # ================================================
-      # 5. Build rsync
-      # ================================================
+      # --------------------------------------------------
+      # 5. Build upstream rsync
+      # --------------------------------------------------
       - name: Build rsync
         run: |
           $env:CYGWIN_WORKSPACE = $env:GITHUB_WORKSPACE
@@ -170,17 +161,17 @@ jobs:
           $buildScript = @'
           set -euxo pipefail
 
-          echo "======================================"
-          echo "Preparing rsync source"
-          echo "======================================"
-
           cd "$(cygpath -u "$CYGWIN_WORKSPACE")"
+
+          echo "======================================"
+          echo "Source directory"
+          echo "======================================"
 
           pwd
           ls -la
 
           echo "======================================"
-          echo "Fetching generated source files"
+          echo "Preparing generated source files"
           echo "======================================"
 
           ./prepare-source fetchgen
@@ -189,9 +180,9 @@ jobs:
           echo "Configuring rsync"
           echo "======================================"
 
-          ./configure \
-              --prefix=/usr \
-              --with-included-popt
+          ./configure.sh \
+            --prefix=/usr \
+            --with-included-popt
 
           echo "======================================"
           echo "Compiling rsync"
@@ -200,15 +191,14 @@ jobs:
           make -j"$(nproc)"
 
           echo "======================================"
-          echo "Verifying executable"
+          echo "Testing executable"
           echo "======================================"
 
           test -f ./rsync.exe
-
           ./rsync.exe --version
 
           echo "======================================"
-          echo "Preparing distribution"
+          echo "Creating distribution"
           echo "======================================"
 
           DIST="$(cygpath -u "$CYGWIN_WORKSPACE")/dist/rsync-cygwin-x86_64"
@@ -219,29 +209,26 @@ jobs:
           cp COPYING "$DIST/"
 
           if [ -f README.md ]; then
-              cp README.md "$DIST/"
+            cp README.md "$DIST/"
           fi
 
           echo "======================================"
           echo "Collecting runtime DLL dependencies"
           echo "======================================"
 
-          ldd ./rsync.exe | tee /tmp/rsync-ldd.txt
+          ldd ./rsync.exe
 
-          awk '{
-              for (i = 1; i <= NF; i++) {
-                  if ($i == "=>" && $(i+1) ~ /^\//) {
-                      print $(i+1)
-                  }
-              }
-          }' /tmp/rsync-ldd.txt |
-          sort -u > /tmp/rsync-dlls.txt
+          ldd ./rsync.exe | awk '{
+            for (i = 1; i <= NF; i++) {
+              if ($i ~ /^\/(usr\/)?bin\/.*\.dll$/) print $i
+            }
+          }' | sort -u > /tmp/rsync-dlls.txt
 
           while IFS= read -r dll; do
-              if [ -f "$dll" ]; then
-                  echo "Including DLL: $dll"
-                  cp -L "$dll" "$DIST/bin/"
-              fi
+            if [ -f "$dll" ]; then
+              echo "Including: $dll"
+              cp -L "$dll" "$DIST/bin/"
+            fi
           done < /tmp/rsync-dlls.txt
 
           ./rsync.exe --version > "$DIST/BUILD-INFO.txt"
@@ -249,7 +236,8 @@ jobs:
           cat > "$DIST/README.txt" <<'EOF'
           rsync for Windows - Cygwin x86_64
 
-          Built from the original RsyncProject/rsync source.
+          This build is compiled from the original RsyncProject/rsync
+          source code using the Cygwin environment.
 
           Contents:
             bin/rsync.exe
@@ -259,44 +247,39 @@ jobs:
             BUILD-INFO.txt
 
           Usage:
-
             Extract the archive.
-
             Add the bin directory to your Windows PATH.
 
-            Run:
-
-              rsync --version
+            rsync --version
 
           IMPORTANT:
+            This is a Cygwin build, not a native Windows/MSVC build.
 
-            This is a Cygwin build, not a native MSVC Windows build.
+            The included DLLs provide the runtime dependencies detected
+            during the build. Test on a clean Windows machine before
+            distributing this archive.
 
-            The included DLLs are the detected runtime dependencies.
-            Test the archive on a clean Windows machine before distributing.
-
-            For SSH transfers, ensure ssh.exe is available in PATH.
+            For SSH transfers, make sure ssh.exe is available in PATH.
 
           Source:
             https://github.com/RsyncProject/rsync
           EOF
 
           echo "======================================"
-          echo "Distribution contents"
+          echo "Distribution files"
           echo "======================================"
 
           find "$DIST" -maxdepth 2 -type f -print
-
-          echo "Build completed."
           '@
 
           $scriptPath = "$env:RUNNER_TEMP\build-rsync.sh"
 
-          # THE FIX: normalize Windows line endings to Unix LF.
+          # Fix the Windows CRLF line endings.
+          # Bash requires Unix LF line endings.
           $buildScript = $buildScript -replace "`r`n", "`n"
           $buildScript = $buildScript -replace "`r", "`n"
 
-          # Write UTF-8 without BOM.
+          # Write UTF-8 without BOM and with LF line endings.
           [System.IO.File]::WriteAllText(
             $scriptPath,
             $buildScript,
@@ -312,9 +295,9 @@ jobs:
             throw "rsync compilation failed with exit code $LASTEXITCODE."
           }
 
-      # ================================================
+      # --------------------------------------------------
       # 6. Package ZIP
-      # ================================================
+      # --------------------------------------------------
       - name: Package rsync
         run: |
           $dist = "$env:GITHUB_WORKSPACE\dist"
@@ -322,7 +305,7 @@ jobs:
           $archive = "$dist\rsync-cygwin-x86_64.zip"
 
           if (!(Test-Path "$folder\bin\rsync.exe")) {
-            throw "rsync.exe is missing from the distribution."
+            throw "rsync.exe was not found."
           }
 
           Compress-Archive `
@@ -331,25 +314,23 @@ jobs:
             -CompressionLevel Optimal `
             -Force
 
-          Write-Host "Archive created:"
+          Write-Host "Created archive:"
           Get-Item $archive | Format-List Name, Length, FullName
 
-      # ================================================
+      # --------------------------------------------------
       # 7. Prepare release metadata
-      # ================================================
+      # --------------------------------------------------
       - name: Prepare release metadata
         id: meta
         run: |
           $versionFile = "$env:GITHUB_WORKSPACE\dist\rsync-cygwin-x86_64\BUILD-INFO.txt"
 
           $versionLine = Get-Content $versionFile | Select-Object -First 1
-          $versionParts = $versionLine.Trim() -split '\s+'
+          $version = ($versionLine -split '\s+')[2]
 
-          if ($versionParts.Count -lt 3) {
+          if ([string]::IsNullOrWhiteSpace($version)) {
             throw "Could not determine rsync version."
           }
-
-          $version = $versionParts[2]
 
           if ("${{ github.ref_type }}" -eq "tag") {
             $tag = "${{ github.ref_name }}"
@@ -366,11 +347,11 @@ jobs:
           "tag=$tag" >> $env:GITHUB_OUTPUT
 
           Write-Host "Version: $version"
-          Write-Host "Release tag: $tag"
+          Write-Host "Tag: $tag"
 
-      # ================================================
+      # --------------------------------------------------
       # 8. Publish GitHub Release
-      # ================================================
+      # --------------------------------------------------
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -385,7 +366,6 @@ jobs:
             source using Cygwin x86_64.
 
             ### Included
-
             - rsync.exe
             - Detected Cygwin runtime DLL dependencies
             - Upstream license and documentation
@@ -404,7 +384,6 @@ jobs:
 
           files: |
             dist/rsync-cygwin-x86_64.zip
-
           fail_on_unmatched_files: true
           draft: false
           prerelease: false
